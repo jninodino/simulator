@@ -1,220 +1,232 @@
-#include "Simulation.hpp"
+#include "Profiler.hpp"
 #include "Renderer.hpp"
+#include "Simulation.hpp"
+#include <string>
 
 #include <cmath>
 
-int main() {
+int main(int argc, char **argv) {
 
-    // ---------------------------------------------------------
-    // Simulation configuration
-    // ---------------------------------------------------------
+  // ---------------------------------------------------------
+  // Simulation configuration
+  // ---------------------------------------------------------
+  Simulation sim;
+  Renderer renderer(1000, 800);
 
-    Simulation sim;
-    Renderer renderer(1000, 800);
+  sim.collisionsEnabled = true;
+  sim.groundHeight = -2.0;
+  sim.restitution = 0.0;
 
-    sim.collisionsEnabled = false;
+  // Semi-Implicit Euler provides better stability for spring systems.
+  sim.integrator = Integrator::SemiImplicitEuler;
+  sim.dragCoefficient = 0.1;
 
-    // Semi-Implicit Euler provides better stability for spring systems.
-    sim.integrator = Integrator::SemiImplicitEuler;
-    sim.dragCoefficient = 0.1;
+  // Time-dependent wind force
+  sim.windEnabled = false;
+  sim.windStrength = 0.0;
+  sim.windFrequency = 2.0;
 
-    // Time-dependent wind force
-    sim.windEnabled = true;
-    sim.windStrength = 0.5;
-    sim.windFrequency = 2.0;
+  // Sphere collision
+  sim.sphereCollisionEnabled = true;
+  sim.sphereCenter = {0.0, 2.0, 0.0};
+  sim.sphereRadius = 2.0;
+  sim.sphereRestitution = 0.0;
 
+  // Cloth self-collision
+  sim.selfCollisionEnabled = true;
+  sim.selfCollisionDistance = 0.07;
 
-    // ---------------------------------------------------------
-    // Cloth particle grid
-    // ---------------------------------------------------------
+  // Select the neighbor search algorithm.
+  sim.useSpatialHash = !(argc > 1 && std::string(argv[1]) == "--brute-force");
 
-    const int rows = 20;
-    const int cols = 25;
-    const double spacing = 0.3;
+  // ---------------------------------------------------------
+  // Cloth particle grid
+  // ---------------------------------------------------------
 
-    // Create a regular grid of 500 particles in the xy-plane.
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < cols; ++c) {
-            Particle p;
+  const int rows = 40;
+  const int cols = 50;
+  const double spacing = 0.15;
 
-            p.position = {
-                (c - (cols - 1) * 0.5) * spacing, // Center horizontally
-                7.0 - r * spacing,                // Extend downwards
-                0.0                              // Initially flat
-            };
+  // Create a regular grid of 500 particles in the xy-plane.
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      Particle p;
 
-            p.mass = 0.1;
-            p.size = 4.0;
+      p.position = {(c - (cols - 1) * 0.5) * spacing, 5.0,
+                    (r - (rows - 1) * 0.5) * spacing};
 
-            // Fix only the two upper corners.
-            p.fixed = (r == 0 && (c == 0 || c == cols - 1));
+      p.fixed = false;
 
-            sim.particles.push_back(p);
-        }
+      p.mass = 0.1;
+      p.size = 4.0;
+
+      // Fix only the two upper corners.
+      // p.fixed = (r == 0 && (c == 0 || c == cols - 1));
+
+      sim.particles.push_back(p);
     }
-    
-    // Convert 2D grid coordinates into a 1D vector index.
-    auto index = [cols](int r, int c) {
-        return static_cast<std::size_t>(r * cols + c);
-    };
+  }
 
-    // ---------------------------------------------------------
-    // Cloth surface triangulation
-    // ---------------------------------------------------------
+  // Convert 2D grid coordinates into a 1D vector index.
+  auto index = [cols](int r, int c) {
+    return static_cast<std::size_t>(r * cols + c);
+  };
 
-    // Split each grid cell into two triangles.
-    for (int r = 0; r < rows - 1; ++r) {
-        for (int c = 0; c < cols - 1; ++c) {
-            // First triangle
-            sim.triangles.push_back({
-                index(r, c),
-                index(r + 1, c),
-                index(r, c + 1)
-            });
+  // ---------------------------------------------------------
+  // Cloth surface triangulation
+  // ---------------------------------------------------------
 
-            // Second triangle
-            sim.triangles.push_back({
-                index(r, c + 1),
-                index(r + 1, c),
-                index(r + 1, c + 1)
-            });
-        }
+  // Split each grid cell into two triangles.
+  for (int r = 0; r < rows - 1; ++r) {
+    for (int c = 0; c < cols - 1; ++c) {
+      // First triangle
+      sim.triangles.push_back({index(r, c), index(r + 1, c), index(r, c + 1)});
+
+      // Second triangle
+      sim.triangles.push_back(
+          {index(r, c + 1), index(r + 1, c), index(r + 1, c + 1)});
     }
+  }
 
+  // ---------------------------------------------------------
+  // Structural springs – resist stretching and compression
+  // ---------------------------------------------------------
 
+  double stiffness = 300.0;
+  double damping = 1.0;
 
-    // ---------------------------------------------------------
-    // Structural springs – resist stretching and compression
-    // ---------------------------------------------------------
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
 
-    double stiffness = 300.0;
-    double damping = 1.0;
+      // Connect to the right neighbor.
+      if (c + 1 < cols) {
+        sim.springs.push_back(
+            {index(r, c), index(r, c + 1), spacing, stiffness, damping});
+      }
 
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < cols; ++c) {
-
-            // Connect to the right neighbor.
-            if (c + 1 < cols) {
-                sim.springs.push_back({
-                    index(r, c),
-                    index(r, c + 1),
-                    spacing,
-                    stiffness,
-                    damping
-                });
-            }
-
-            // Connect to the lower neighbor.
-            if (r + 1 < rows) {
-                sim.springs.push_back({
-                    index(r, c),
-                    index(r + 1, c),
-                    spacing,
-                    stiffness,
-                    damping
-                });
-            }
-        }
+      // Connect to the lower neighbor.
+      if (r + 1 < rows) {
+        sim.springs.push_back(
+            {index(r, c), index(r + 1, c), spacing, stiffness, damping});
+      }
     }
+  }
 
+  // ---------------------------------------------------------
+  // Shear springs – resist diagonal deformation
+  // ---------------------------------------------------------
 
-    // ---------------------------------------------------------
-    // Shear springs – resist diagonal deformation
-    // ---------------------------------------------------------
+  // Calculate diagonal rest length using the Pythagorean theorem.
+  const double diagonalLength = spacing * std::sqrt(2.0);
 
-    // Calculate diagonal rest length using the Pythagorean theorem.
-    const double diagonalLength = spacing * std::sqrt(2.0);
+  // Connect both diagonals of each grid cell.
+  for (int r = 0; r < rows - 1; ++r) {
+    for (int c = 0; c < cols - 1; ++c) {
 
-    // Connect both diagonals of each grid cell.
-    for (int r = 0; r < rows - 1; ++r) {
-        for (int c = 0; c < cols - 1; ++c) {
+      // Upper-left to lower-right
+      sim.springs.push_back(
+          {index(r, c), index(r + 1, c + 1), diagonalLength, 200.0, 1.0});
 
-            // Upper-left to lower-right
-            sim.springs.push_back({
-                index(r, c),
-                index(r + 1, c + 1),
-                diagonalLength,
-                200.0,
-                1.0
-            });
-
-            // Upper-right to lower-left
-            sim.springs.push_back({
-                index(r, c + 1),
-                index(r + 1, c),
-                diagonalLength,
-                200.0,
-                1.0
-            });
-        }
+      // Upper-right to lower-left
+      sim.springs.push_back(
+          {index(r, c + 1), index(r + 1, c), diagonalLength, 200.0, 1.0});
     }
+  }
 
+  // ---------------------------------------------------------
+  // Bending springs – approximate resistance to bending
+  // ---------------------------------------------------------
 
-    // ---------------------------------------------------------
-    // Bending springs – approximate resistance to bending
-    // ---------------------------------------------------------
+  // Connect particles two grid positions apart.
+  // Lower stiffness allows the cloth to remain flexible.
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
 
-    // Connect particles two grid positions apart.
-    // Lower stiffness allows the cloth to remain flexible.
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < cols; ++c) {
+      // Horizontal bending spring
+      if (c + 2 < cols) {
+        sim.springs.push_back(
+            {index(r, c), index(r, c + 2), 2.0 * spacing, 30.0, 1.0});
+      }
 
-            // Horizontal bending spring
-            if (c + 2 < cols) {
-                sim.springs.push_back({
-                    index(r, c),
-                    index(r, c + 2),
-                    2.0 * spacing,
-                    30.0,
-                    1.0
-                });
-            }
-
-            // Vertical bending spring
-            if (r + 2 < rows) {
-                sim.springs.push_back({
-                    index(r, c),
-                    index(r + 2, c),
-                    2.0 * spacing,
-                    30.0,
-                    1.0
-                });
-            }
-        }
+      // Vertical bending spring
+      if (r + 2 < rows) {
+        sim.springs.push_back(
+            {index(r, c), index(r + 2, c), 2.0 * spacing, 30.0, 1.0});
+      }
     }
+  }
 
+  // ---------------------------------------------------------
+  // Fixed timestep initialization
+  // ---------------------------------------------------------
 
-    // ---------------------------------------------------------
-    // Fixed timestep initialization
-    // ---------------------------------------------------------
+  // 200 physics updates per simulated second.
+  const double dt = 0.005;
 
-    // 200 physics updates per simulated second.
-    const double dt = 0.005;
+  double previousTime = glfwGetTime();
+  double accumulator = 0.0;
+  // ---------------------------------------------------------
+  // Main simulation loop
+  // ---------------------------------------------------------
 
-    double previousTime = glfwGetTime();
-    double accumulator = 0.0;
+  const Simulation initialState = sim;
+  auto lastReport = Profiler::Clock::now();
 
+  while (!renderer.shouldClose()) {
+    double currentTime = glfwGetTime();
+    double frameTime = currentTime - previousTime;
+    previousTime = currentTime;
 
-    // ---------------------------------------------------------
-    // Main simulation loop
-    // ---------------------------------------------------------
-
-    while (!renderer.shouldClose()) {
-        double currentTime = glfwGetTime();
-
-        // Accumulate elapsed real time between frames.
-        accumulator += currentTime - previousTime;
-        previousTime = currentTime;
-
-        // Advance physics independently of the rendering frame rate.
-        while (accumulator >= dt) {
-            sim.step(dt);
-            accumulator -= dt;
-        }
-
-        // Render the current simulation state.
-        renderer.render(sim);
+    // Reset simulation.
+    if (renderer.resetRequested) {
+      sim = initialState;
+      accumulator = 0.0;
+      renderer.resetRequested = false;
     }
 
-    return 0;
+    // Continuous physics updates.
+    else if (!renderer.paused) {
+      accumulator += frameTime;
+
+      // Limit physics updates per frame to avoid the spiral of death.
+      const int maxSubsteps = 8;
+      int substeps = 0;
+
+      while (accumulator >= dt && substeps < maxSubsteps) {
+        sim.step(dt);
+        accumulator -= dt;
+        ++substeps;
+      }
+
+      // Discard excessive backlog to keep the viewer responsive.
+      if (accumulator >= dt) {
+        accumulator = std::fmod(accumulator, dt);
+      }
+    }
+
+    // Single physics step.
+    else if (renderer.stepRequested) {
+      sim.step(dt);
+    }
+
+    renderer.stepRequested = false;
+
+    // Measure rendering time.
+    {
+      Profiler::Scope timer(Profiler::Section::Render);
+      renderer.render(sim);
+    }
+
+    // Print performance statistics once per second.
+    auto now = Profiler::Clock::now();
+
+    double elapsed = std::chrono::duration<double>(now - lastReport).count();
+
+    if (elapsed >= 1.0) {
+      Profiler::report(elapsed, dt, sim.useSpatialHash);
+      lastReport = now;
+    }
+  }
+
+  return 0;
 }
